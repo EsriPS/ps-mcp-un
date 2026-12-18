@@ -1073,9 +1073,37 @@ class TestNormalizeResultTypes:
 
 
 class TestValidateTraceRequest:
-    def test_invalid_trace_type(self) -> None:
-        with pytest.raises(ValueError, match="Invalid trace_type"):
-            svc._validate_trace_request("nope", [{"global_id": "{a}"}], None, None)
+    def test_unknown_trace_type_is_passed_through_not_rejected(self) -> None:
+        starts, barriers, stops = svc._validate_trace_request(
+            "futureTrace", [{"global_id": "{a}"}], None, None
+        )
+        assert len(starts) == 1 and barriers == [] and stops == []
+
+    def test_unknown_trace_type_needs_no_starting_point_check(self) -> None:
+        starts, _, _ = svc._validate_trace_request("futureTrace", None, None, None)
+        assert starts == []
+
+    def test_trace_type_required_without_named_trace(self) -> None:
+        with pytest.raises(ValueError, match="trace_type is required"):
+            svc._validate_trace_request(None, [{"global_id": "{a}"}], None, None)
+
+    def test_named_trace_needs_no_trace_type_or_starting_point(self) -> None:
+        starts, barriers, stops = svc._validate_trace_request(
+            None, None, [{"global_id": "{b}"}], None, named_trace=True
+        )
+        assert starts == [] and len(barriers) == 1 and stops == []
+
+    def test_named_trace_skips_type_rules(self) -> None:
+        # A saved downstream trace may legitimately be run with several starts.
+        starts, _, stops = svc._validate_trace_request(
+            "loops",
+            [{"global_id": "{a}"}, {"global_id": "{b}"}],
+            None,
+            None,
+            [{"global_id": "{z}"}],
+            named_trace=True,
+        )
+        assert len(starts) == 2 and len(stops) == 1
 
     @pytest.mark.parametrize("trace_type", sorted(svc._UN_TRACE_TYPES - {"shortestPath"}))
     def test_every_type_accepts_one_start(self, trace_type: str) -> None:
@@ -1090,9 +1118,11 @@ class TestValidateTraceRequest:
         with pytest.raises(ValueError, match="At least one starting point"):
             svc._validate_trace_request("downstream", [], None, None)
 
-    def test_shortest_path_needs_two_starts(self) -> None:
-        with pytest.raises(ValueError, match="two starting points"):
-            svc._validate_trace_request("shortestPath", [{"global_id": "{a}"}], None, None)
+    def test_shortest_path_with_one_start_is_left_to_the_server(self) -> None:
+        starts, _, _ = svc._validate_trace_request(
+            "shortestPath", [{"global_id": "{a}"}], None, None
+        )
+        assert len(starts) == 1
 
     def test_subnetwork_by_name_has_empty_locations(self) -> None:
         starts, barriers, stops = svc._validate_trace_request("subnetwork", None, None, "RMT001")
@@ -1288,8 +1318,14 @@ class TestUtilityNetworkTraceTool:
 
     async def test_invalid_input_returns_error_without_connecting(self) -> None:
         with patch.object(svc, "_connect_gis") as connect:
-            result = await self._call(trace_type="bogus", starting_points=[{"global_id": "{a}"}])
-        assert "Invalid trace_type" in result["error"]
+            result = await self._call(trace_type="downstream", starting_points=[])
+        assert "At least one starting point" in result["error"]
+        connect.assert_not_called()
+
+    async def test_missing_trace_type_returns_error_without_connecting(self) -> None:
+        with patch.object(svc, "_connect_gis") as connect:
+            result = await self._call(starting_points=[{"global_id": "{a}"}])
+        assert "trace_type is required" in result["error"]
         connect.assert_not_called()
 
     async def test_success_summarizes_and_limits(self) -> None:
@@ -1365,6 +1401,169 @@ class TestUtilityNetworkTraceTool:
             await self._call(trace_type="connected", starting_points=[{"global_id": "{a}"}])
 
 
+class TestSavedTraceThroughUtilityNetworkTrace:
+    URL = "https://server/arcgis/rest/services/UN/FeatureServer"
+    CONFIG: ClassVar[dict[str, Any]] = {
+        "globalId": "{CFG}",
+        "title": "Distribution Downstream",
+        "traceType": "downstream",
+    }
+
+    def _run(self, config: dict[str, Any] | None = None, **kwargs):
+        manager = MagicMock()
+        manager.trace.return_value = {"success": True, "traceResults": {"elements": []}}
+        with (
+            patch.object(svc, "UtilityNetworkManager", return_value=manager),
+            patch.object(svc, "_named_trace_config", return_value=config or self.CONFIG),
+            patch.object(svc, "_resolve_feature_tier") as resolve,
+        ):
+            raw = svc.run_utility_network_trace(MagicMock(), self.URL, **kwargs)
+        return manager, raw, resolve
+
+    def test_uses_saved_config_id_and_persisted_trace_type(self) -> None:
+        manager, raw, _ = self._run(
+            named_trace_name="Distribution Downstream",
+            starting_points=[{"global_id": "{a}", "terminal_id": 8}],
+            barriers=[{"global_id": "{b}"}],
+            result_types=["features"],
+            moment=5,
+        )
+        kwargs = manager.trace.call_args.kwargs
+        assert kwargs["trace_config_global_id"] == "{CFG}"
+        assert kwargs["trace_type"] == "downstream"
+        assert kwargs["configuration"] is None
+        assert [loc["traceLocationType"] for loc in kwargs["locations"]] == [
+            "startingPoint",
+            "barrier",
+        ]
+        assert kwargs["result_types"] == [{"type": "features"}]
+        assert kwargs["moment"] == 5
+        assert raw["_traceType"] == "downstream"
+
+    def test_saved_trace_accepts_several_starting_points(self) -> None:
+        manager, _, _ = self._run(
+            config={**self.CONFIG, "traceType": "loops"},
+            named_trace_name="x",
+            starting_points=[{"global_id": "{a}"}, {"global_id": "{b}"}],
+        )
+        assert len(manager.trace.call_args.kwargs["locations"]) == 2
+
+    def test_ignored_configuration_is_reported(self) -> None:
+        _, raw, _ = self._run(
+            named_trace_name="x",
+            starting_points=[{"global_id": "{a}"}],
+            trace_configuration={"includeBarriers": False},
+            tier_name="Dist",
+        )
+        assert "trace_configuration" in raw["_warnings"][0]
+        assert "tier_name" in raw["_warnings"][0]
+
+    def test_no_tier_lookup_and_no_isolation_check_for_saved_trace(self) -> None:
+        manager, _, resolve = self._run(
+            config={**self.CONFIG, "traceType": "isolation"},
+            named_trace_name="x",
+            starting_points=[{"global_id": "{a}"}],
+        )
+        resolve.assert_not_called()
+        manager.trace.assert_called_once()
+
+    def test_saved_trace_without_global_id_raises(self) -> None:
+        with pytest.raises(ValueError, match="no globalId"):
+            self._run(config={"title": "x", "traceType": "downstream"}, named_trace_name="x")
+
+
+class TestVersionTargeting:
+    URL = "https://server/arcgis/rest/services/UN/FeatureServer"
+
+    def test_version_name_is_set_on_the_manager(self) -> None:
+        manager = MagicMock()
+        manager._version_name = None
+        manager.trace.return_value = {"success": True, "traceResults": {"elements": []}}
+        with patch.object(svc, "UtilityNetworkManager", return_value=manager):
+            svc.run_utility_network_trace(
+                MagicMock(),
+                self.URL,
+                trace_type="connected",
+                starting_points=[{"global_id": "{a}"}],
+                version_name="owner.design_v1",
+            )
+        assert manager._version_name == "owner.design_v1"
+
+    def test_no_version_leaves_the_manager_untouched(self) -> None:
+        manager = MagicMock()
+        manager._version_name = None
+        svc._apply_version(manager, None)
+        assert manager._version_name is None
+
+
+class TestQueryTraceConfigurations:
+    def _manager(self, payload: dict[str, Any]) -> MagicMock:
+        manager = MagicMock()
+        manager.trace_configurations.return_value.query.return_value = payload
+        return manager
+
+    def test_server_error_is_raised_not_hidden_as_no_traces(self) -> None:
+        manager = self._manager({"error": {"code": 499, "message": "Token Required"}})
+        with pytest.raises(RuntimeError, match="Token Required"):
+            svc._query_trace_configurations(manager)
+
+    def test_named_trace_lookup_surfaces_the_server_error(self) -> None:
+        manager = self._manager({"error": {"code": 499, "message": "Token Required"}})
+        with pytest.raises(RuntimeError, match="Token Required"):
+            svc._named_trace_config(manager, "anything")
+
+    def test_returns_the_configurations(self) -> None:
+        manager = self._manager({"traceConfigurations": [{"title": "A"}]})
+        assert svc._query_trace_configurations(manager) == [{"title": "A"}]
+
+    def test_empty_list_is_still_valid(self) -> None:
+        assert svc._query_trace_configurations(self._manager({"traceConfigurations": []})) == []
+
+
+class TestUtilityNetworkTraceToolOpenEnded:
+    URL = "https://server/arcgis/rest/services/UN/FeatureServer"
+    RAW: ClassVar[dict[str, Any]] = {"success": True, "traceResults": {"elements": []}}
+
+    async def _call(self, raw: dict[str, Any], **kwargs):
+        with (
+            patch.object(svc, "_connect_gis", return_value=MagicMock()),
+            patch.object(svc, "run_utility_network_trace", return_value=dict(raw)),
+            patch.object(svc, "_enrich_trace_elements", side_effect=lambda r, *_: r),
+        ):
+            return await svc.utility_network_trace(network_service_url=self.URL, **kwargs)
+
+    async def test_unknown_trace_type_runs_with_a_warning(self) -> None:
+        result = await self._call(
+            self.RAW, trace_type="futureTrace", starting_points=[{"global_id": "{a}"}]
+        )
+        assert "error" not in result
+        assert any("sent to the server as is" in w for w in result["warnings"])
+
+    async def test_saved_trace_response_names_the_trace_and_resolved_type(self) -> None:
+        raw = {**self.RAW, "_traceType": "downstream", "_warnings": ["tier_name was ignored"]}
+        result = await self._call(
+            raw, named_trace_name="Distribution Downstream", starting_points=[{"global_id": "{a}"}]
+        )
+        assert result["traceType"] == "downstream"
+        assert result["namedTraceName"] == "Distribution Downstream"
+        assert "tier_name was ignored" in result["warnings"]
+        assert "_traceType" not in result and "_warnings" not in result
+
+    async def test_run_errors_are_returned_not_raised(self) -> None:
+        with (
+            patch.object(svc, "_connect_gis", return_value=MagicMock()),
+            patch.object(
+                svc, "run_utility_network_trace", side_effect=ValueError("saved trace not found")
+            ),
+        ):
+            result = await svc.utility_network_trace(
+                network_service_url=self.URL,
+                named_trace_name="nope",
+                starting_points=[{"global_id": "{a}"}],
+            )
+        assert result == {"error": "saved trace not found"}
+
+
 class TestSkillFiles:
     def test_every_prompt_skill_file_exists(self) -> None:
         import inspect
@@ -1432,11 +1631,11 @@ class TestTraceTypeRules:
 
     START: ClassVar[list[dict[str, Any]]] = [{"global_id": "{a}"}]
 
-    def test_loops_rejects_multiple_starting_points(self) -> None:
-        with pytest.raises(ValueError, match="single starting point"):
-            svc._validate_trace_request(
-                "loops", [{"global_id": "{a}"}, {"global_id": "{b}"}], None, None
-            )
+    def test_loops_with_several_starting_points_only_warns(self) -> None:
+        starts = [{"global_id": "{a}"}, {"global_id": "{b}"}]
+        normalized, _, _ = svc._validate_trace_request("loops", starts, None, None)
+        assert len(normalized) == 2
+        assert "single starting point" in svc._trace_warnings("loops", starts, None)[0]
 
     def test_path_accepts_stopping_points(self) -> None:
         _, _, stops = svc._validate_trace_request(
@@ -1465,15 +1664,25 @@ class TestTraceTypeRules:
         )
         assert starts == []
 
-    def test_shortest_path_message_points_to_path(self) -> None:
-        with pytest.raises(ValueError, match="path trace"):
-            svc._validate_trace_request("shortestPath", self.START, None, None)
+    def test_shortest_path_with_one_start_warns_and_points_to_path(self) -> None:
+        warnings = svc._trace_warnings("shortestPath", self.START, None)
+        assert any("deprecated" in w and "trace_type='path'" in w for w in warnings)
+        assert any("two starting points" in w for w in warnings)
 
     def test_warnings_for_shortest_path_and_path_without_stop(self) -> None:
-        assert "deprecated" in svc._trace_warnings("shortestPath", None)[0]
-        assert "stopping point" in svc._trace_warnings("path", None)[0]
-        assert svc._trace_warnings("path", [{"global_id": "{z}"}]) == []
-        assert svc._trace_warnings("connected", None) == []
+        two = [{"global_id": "{a}"}, {"global_id": "{b}"}]
+        assert svc._trace_warnings("shortestPath", two, None) != []
+        assert "deprecated" in svc._trace_warnings("shortestPath", two, None)[0]
+        assert "stopping point" in svc._trace_warnings("path", self.START, None)[0]
+        assert svc._trace_warnings("path", self.START, [{"global_id": "{z}"}]) == []
+        assert svc._trace_warnings("connected", self.START, None) == []
+
+    def test_unknown_trace_type_warns(self) -> None:
+        warnings = svc._trace_warnings("futureTrace", self.START, None)
+        assert len(warnings) == 1 and "sent to the server as is" in warnings[0]
+
+    def test_no_warnings_for_a_saved_trace(self) -> None:
+        assert svc._trace_warnings("loops", [{}, {}], None, "My saved trace") == []
 
 
 class TestFilterBarrierDetection:

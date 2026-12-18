@@ -131,7 +131,7 @@ REST operation.
 
 | Argument | REST parameter | Notes |
 |----------|----------------|-------|
-| `trace_type` | `traceType` | `connected`, `subnetwork`, `subnetworkController`, `upstream`, `downstream`, `isolation`, `loops`, `path`, `circuit`, `shortestPath` (deprecated) |
+| `trace_type` | `traceType` | Required unless `named_trace_name` is given. `connected`, `subnetwork`, `subnetworkController`, `upstream`, `downstream`, `isolation`, `loops`, `path`, `circuit`, `shortestPath` (deprecated). Any other value is sent to the server as is, with a warning. |
 | `starting_points` | `traceLocations` (`startingPoint`) | List of `{global_id, terminal_id?, percent_along?}`. |
 | `barriers` | `traceLocations` (`barrier`) | Same shape, plus `is_filter_barrier`. |
 | `stopping_points` | `traceLocations` (`stoppingPoint`) | `path` traces only. |
@@ -139,6 +139,8 @@ REST operation.
 | `configuration_overrides` | `traceConfiguration` | Merged over the tier defaults (or over `trace_configuration`). |
 | `result_types` | `resultTypes` | `elements` (default), `features`, `connectivity`, `aggregatedGeometry`, `associations`, `circuits`. Strings or objects (`include_geometry`, `include_propagated_values`, `network_attribute_names`, ...). |
 | `domain_network_name`, `tier_name`, `target_tier_name`, `subnetwork_name` | inside `traceConfiguration` | Fill keys the configuration leaves empty. They never replace a populated value. |
+| `named_trace_name` | `traceConfigurationGlobalId` | Run a saved trace configuration by name. Its persisted type and configuration are used (and `trace_type`, `trace_configuration`, `configuration_overrides` and scoping are ignored, with a warning). Starting points, barriers, `result_types`, `moment` and `out_sr` still apply. |
+| `version_name` | `gdbVersion` | Branch version to trace. Default is DEFAULT. Metadata, terminal and tier lookups still read DEFAULT. |
 | `moment`, `out_sr` | `moment`, `outSR` | Session moment (epoch ms) and output wkid. |
 | `use_tier_defaults`, `max_elements`, `summarize` | router only | Tier defaults on/off, element cap (default 500), grouped counts. |
 
@@ -156,10 +158,10 @@ also lists which tool supplies each value.
 | `upstream` | M | O | X | Tier (derived; pass `tier_name` if ambiguous) |
 | `downstream` | M | O | X | Tier (derived; pass `tier_name` if ambiguous) |
 | `isolation` | M | O | X | A filter barrier, in the configuration or on a barrier location |
-| `loops` | M, exactly one | O | X | |
+| `loops` | M, normally one (more only warns) | O | X | |
 | `path` | M | O | M for traditional domains | Enterprise 12.1 or later. Optional cost attribute, `numPaths`, `maxHops` |
 | `circuit` | M, or `trace_configuration.circuitName` | O | X | Telecom domain network. Enterprise 12.1 or later |
-| `shortestPath` | M, two | O | X | `shortestPathNetworkAttributeName`. Deprecated in 12.1: use `path` |
+| `shortestPath` | M, two (fewer only warns) | O | X | `shortestPathNetworkAttributeName`. Deprecated in 12.1: use `path` |
 
 #### Behavior added by the router
 
@@ -169,12 +171,19 @@ also lists which tool supplies each value.
   membership, or from `domain_network_name` + `tier_name` when there are no starting
   points. An ambiguous tier returns `status: "tier_ambiguous"`, and a feature outside any
   subnetwork returns `tier_no_membership`. Set `use_tier_defaults=false` to disable.
-- **Validation before any network call.** A bad trace type, a missing GlobalID,
+- **Validation before any network call.** A missing `trace_type`, a missing GlobalID,
   `percent_along` outside 0 to 1, an unknown result type, a missing starting point,
-  more than one `loops` start, `stopping_points` on a non-path trace, or an isolation
-  trace with no filter barrier returns `{"error": "..."}`.
-- **Warnings.** A `warnings` list is added for a deprecated `shortestPath` and for a
-  `path` trace without stopping points.
+  `stopping_points` on a trace type other than `path`, or an isolation trace with no
+  filter barrier returns `{"error": "..."}`. Only rules that are certain are enforced.
+- **Open-ended on purpose.** A trace type the tool does not know is sent to the server
+  as is. Rules that are recommendations or depend on the server version (one start for
+  `loops`, two for `shortestPath`, a stopping point for `path`) produce a `warnings`
+  entry and are left to the server. Any key can be sent in `trace_configuration`.
+- **Warnings.** A `warnings` list reports an unknown trace type, a deprecated
+  `shortestPath`, unusual start counts, a `path` trace without stopping points, and
+  settings ignored because a saved trace was used.
+- **Errors are not hidden.** Reading saved traces raises when the server answers with
+  an error (for example an expired token, code 499) instead of returning an empty list.
 - **Retry.** If the server reports "No starting points found", topology is validated
   once and the trace is retried.
 - **Name enrichment.** `elements` gain `sourceName`, `assetGroupName`, `assetTypeName`.
@@ -220,11 +229,26 @@ Shortest route between two devices (Enterprise 12.1 or later):
 }
 ```
 
+#### Coverage of the REST `trace` operation
+
+| REST parameter | Tool argument |
+|----------------|---------------|
+| `traceType` | `trace_type` (or the saved trace's persisted type) |
+| `traceLocations` | `starting_points`, `barriers`, `stopping_points` |
+| `traceConfiguration` | `trace_configuration`, `configuration_overrides`, tier defaults, scoping arguments |
+| `traceConfigurationGlobalId` | `named_trace_name` |
+| `resultTypes` | `result_types` |
+| `moment`, `outSR`, `gdbVersion` | `moment`, `out_sr`, `version_name` |
+| `sessionId` | not exposed. Traces are read-only, so a version locked by another editing session is rejected |
+| `async` | not exposed. Every trace runs synchronously. The SDK's async mode returns job status instead of results and polls without a delay, so it needs testing against an async-enabled server first |
+| `f` | not exposed. Always JSON |
+
 #### Which trace tool to use
 
 | Need | Tool |
 |------|------|
-| A saved configuration matches | `network_named_trace` |
+| A saved configuration matches, one starting feature | `network_named_trace` |
+| A saved configuration matches, with several starts, barriers or other result types | `utility_network_trace` with `named_trace_name` |
 | Everything else, including simple upstream/downstream | `utility_network_trace` |
 
 The agent-facing guide is the `utility_network_trace_guide` prompt, served from

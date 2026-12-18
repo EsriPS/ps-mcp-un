@@ -14,7 +14,8 @@ Sources: Esri REST `trace` operation, ArcGIS Pro "Utility network trace types" a
 
 | Situation | Tool |
 |-----------|------|
-| A saved (named) trace matches the request | `network_named_trace` (see `utility_network_named_trace_execution`). Preferred, because engineers encode barriers, functions and filters in it. |
+| A saved (named) trace matches the request, one starting feature | `network_named_trace` (see `utility_network_named_trace_execution`). Preferred, because engineers encode barriers, functions and filters in it. It asks for a terminal and checks the tier for you |
+| A saved (named) trace matches, but you need several starting points, barriers, other result types, `moment` or a branch version | `utility_network_trace` with `named_trace_name` (this guide, section 2) |
 | Every other trace: any trace type, one or several starting points, barriers, stopping points, custom configuration, any result type | `utility_network_trace` (this guide) |
 
 ## 1. Pre-flight Checklist (every trace)
@@ -48,7 +49,7 @@ Single-terminal features include service points, meters, line ends, junctions an
 
 | Parameter | Type | Meaning | How to obtain |
 |-----------|------|---------|---------------|
-| `trace_type` | string, **always required** | `connected`, `subnetwork`, `subnetworkController`, `upstream`, `downstream`, `isolation`, `loops`, `path`, `circuit`, `shortestPath` (deprecated) | From the user's question, section 3 |
+| `trace_type` | string, **required unless `named_trace_name` is given** | `connected`, `subnetwork`, `subnetworkController`, `upstream`, `downstream`, `isolation`, `loops`, `path`, `circuit`, `shortestPath` (deprecated). Any other value is sent to the server as is, with a warning | From the user's question, section 3 |
 | `starting_points` | list of locations | Where the trace begins | Steps 3 and 4 |
 | `barriers` | list of locations | Features that stop the trace. A barrier with `is_filter_barrier: true` is a filter barrier | Steps 3 and 4 |
 | `stopping_points` | list of locations | End of a path. **`path` only** | Steps 3 and 4 |
@@ -60,6 +61,8 @@ Single-terminal features include service points, meters, line ends, junctions an
 | `target_tier_name` | string | Tier where an upstream/downstream trace ends (multi-tier traces) | Step 5 |
 | `subnetwork_name` | string | Subnetwork to trace by name | Query the subnetwork table (section 3.2) |
 | `use_tier_defaults` | bool, default true | Use the tier's subnetwork definition as the configuration | Leave true unless the user wants an unscoped trace |
+| `named_trace_name` | string | Run a saved trace configuration. Its persisted trace type and configuration replace `trace_type`, `trace_configuration`, `configuration_overrides` and the tier/subnetwork scoping (the response lists what was ignored). Starting points, barriers, `result_types`, `moment`, `out_sr` and `version_name` still apply | `network_list_named_traces()` |
+| `version_name` | string | Branch version to trace (REST `gdbVersion`), for example `owner.design_v1`. Default is the DEFAULT version. Metadata, terminal and tier lookups still read DEFAULT | User, or the version management service |
 | `moment` | int | Epoch milliseconds, to trace the network as of a past time | User |
 | `out_sr` | int | Output spatial reference wkid | User |
 | `max_elements` | int or null, default 500 | Cap on returned `elements` | Raise only if the user needs the full list |
@@ -87,10 +90,10 @@ Summary matrix. M = mandatory, O = optional, X = not used or rejected.
 | `upstream` | M (1+) | O | X | M (derived or supplied) | none | any |
 | `downstream` | M (1+) | O | X | M (derived or supplied) | none | any |
 | `isolation` | M (1+) | O | X | M (derived or supplied) | A **filter barrier** | 10.7 or later |
-| `loops` | M (exactly 1) | O | X | O | none | any |
+| `loops` | M (1 is the norm; more only warns) | O | X | O | none | any |
 | `path` | M (1+) | O | M for traditional domains, O for telecom | O | none | 12.1 or later |
 | `circuit` | M (1+) **or** `trace_configuration.circuitName` | O | X | M (telecom domain) | Telecom domain network | 12.1 or later |
-| `shortestPath` (deprecated) | M (2) | O | X | O | `shortestPathNetworkAttributeName` | any (deprecated 12.1) |
+| `shortestPath` (deprecated) | M (2; fewer only warns) | O | X | O | `shortestPathNetworkAttributeName` | any (deprecated 12.1) |
 
 "Derived" means the tool works the tier out from the starting point's subnetwork membership. Supply `tier_name` only when the tool reports it is ambiguous, or when you have no starting point.
 
@@ -240,7 +243,7 @@ Purpose: find features that take part in loops (areas where flow direction is am
 
 | | |
 |-|-|
-| Mandatory | `starting_points` with **exactly one** entry. The tool rejects more than one |
+| Mandatory | `starting_points`, normally **one** entry. With more the tool still runs and adds a warning, because Esri describes a loops trace as starting from a single point |
 | Optional | `barriers`; `configuration_overrides` such as a condition barrier for one phase, or `filterBitsetNetworkAttributeName` to return only loops that keep the same bit set (for example the same phase) all the way around; `domain_network_name`, `tier_name` |
 
 Prerequisites: step 3 and 4 for the single start. The trace is connectivity-based and does not use tier defaults.
@@ -289,7 +292,7 @@ Deprecated from Enterprise 12.1 and Pro 3.7. It still works until the next major
 
 | | |
 |-|-|
-| Mandatory | `starting_points` with **two** entries (the two ends of the path) |
+| Mandatory | `starting_points` with **two** entries (the two ends of the path). With fewer the tool still runs and adds a warning, and the server decides |
 | Mandatory | `shortestPathNetworkAttributeName` in the configuration (numeric attribute) |
 | Optional | `barriers`, traversability settings, `result_types` |
 
@@ -346,6 +349,18 @@ Pass these as `trace_configuration` (replaces defaults) or `configuration_overri
 | `nearestNeighbor` | object | Return the N nearest assets by cost: `count`, `costNetworkAttributeName`, `nearestCategories`, `nearestAssets` | none |
 | `numPaths`, `maxHops`, `inferConnectivity` | number / number / bool | `path` options (names follow the Pro tool parameters) | 1 / 100 / false |
 
+Other configuration objects (shapes from the Esri REST reference):
+
+| Key | Object shape |
+|-----|--------------|
+| `functionBarriers` | `{"functionType": "add", "networkAttributeName": "Load", "operator": "greaterThan", "value": "100", "useLocalValues": false}` |
+| `filterFunctionBarriers` | same as `functionBarriers` without `useLocalValues` |
+| `propagators` | `{"networkAttributeName": "Phases Normal", "substitutionAttributeName": "", "propagatorfunctionType": "bitwiseAnd", "operator": "includesAny", "value": "7", "propagatedAttributeName": "Phases Current"}`. `propagatorfunctionType` is `bitwiseAnd`, `min` or `max`. Note the lower-case `f` in the key, as Esri documents it |
+| `nearestNeighbor` | `{"count": 3, "costNetworkAttributeName": "Shape length", "nearestCategories": ["Service Point"], "nearestAssets": [{"networkSourceId": 9, "assetGroupCode": 7, "assetTypeCode": 1}]}` |
+| `outputFilters` / `nearestAssets` entries | `{"networkSourceId": 9, "assetGroupCode": 7, "assetTypeCode": 1}` |
+
+A function can carry a display alias in the results (Enterprise 12.1 and later): add `"functionName": "Total load"` to the function object. Confirm the key on your server before relying on it.
+
 Condition object (used by `conditionBarriers`, `filterBarriers`, `outputConditions`, and inside `functions[].conditions`):
 
 ```json
@@ -395,7 +410,19 @@ Default is `["elements"]`. Ask for the least that answers the question.
 | `associations` | Containment and structural-attachment associations in the result | Containers and structures |
 | `circuits` | The circuit definition (telecom `circuit` trace) | Circuit reports |
 
-Object form, for options: `{"type": "features", "include_geometry": true, "include_propagated_values": true, "network_attribute_names": ["Is subnetwork controller"]}`. `features`, `connectivity` and `elements` responses contain `sourceMapping` (string `networkSourceId` to source name). The `paths` result type (Enterprise 12.2) is not supported by this tool.
+Object form, for options: `{"type": "features", "include_geometry": true, "include_propagated_values": true, "network_attribute_names": ["Is subnetwork controller"]}`.
+
+| Option | Effect |
+|--------|--------|
+| `include_geometry` | Add feature geometry |
+| `include_propagated_values` | Add propagated values (for example phases) to each feature |
+| `include_domain_descriptions` | Add the description next to each coded value |
+| `include_flow_directions` | Add subnetwork-based flow direction to each element (Enterprise 12.1 and later) |
+| `network_attribute_names` | Network attributes to return with each feature |
+| `diagram_template_name` | Diagram template to apply |
+| `result_type_fields` | Extra fields per source: `[{"networkSourceId": 9, "fieldname": "assetid"}]` |
+
+ `features`, `connectivity` and `elements` responses contain `sourceMapping` (string `networkSourceId` to source name). The `paths` result type (Enterprise 12.2) is not supported by this tool.
 
 Interpret results with `utility_network_trace_interpretation`. For customer counts and totals over large traces, prefer `functions` and `summarize=true` over listing every element (see `large_result_aggregation`).
 
@@ -407,10 +434,11 @@ Interpret results with `utility_network_trace_interpretation`. For customer coun
 | `status: "tier_ambiguous"` with `memberTiers` or `configuredTiers` | The start feature fits several tiers. No trace was run | Ask the user which tier. Call again with `tier_name` |
 | `status: "tier_no_membership"` | The feature is in no built subnetwork. No trace was run | Tell the user. Offer another start feature, or `connected` if connectivity is what they need |
 | `tierResolution.resolvedBy == "configured"` | Tier was inferred from configuration, not membership | Say the result is best-effort |
-| `warnings` list | Non-fatal advice (deprecated trace type, path without stopping point) | Pass the substance to the user |
+| `warnings` list | Non-fatal advice (unknown trace type, deprecated trace type, unusual start counts, path without stopping point, settings ignored by a saved trace) | Pass the substance to the user |
 | `traceResults.totalElements`, `truncated`, `note` | The element list was cut at `max_elements` | Say how many exist. Use `summarize` or raise `max_elements` if needed |
 | `summary` | Counts by source and asset group | Lead the answer with it for large traces |
 | A raised "Trace failed" error | The server rejected the trace | Report the server message. Do not retry with guessed values |
+| "Could not read named trace configurations ... Check the ArcGIS token" | The server answered with an error such as an expired token (code 499) | Tell the user the ArcGIS token or service URL needs attention. Do not retry |
 | "Trace spans multiple subnetworks" | The trace was not scoped to one tier definition | Pass `tier_name`, or choose a feature that is in one subnetwork |
 
 ## 8. Troubleshooting
@@ -436,3 +464,24 @@ ecommendedFor) matches the trace |
 5. Keep requests small: request only the result types the question needs.
 6. State your assumptions in the answer: the terminal chosen on a multi-terminal device, a default `percent_along`, the tier resolved, a truncated list. Do not raise a caveat about the direction of a single terminal (`recommendedFor: "any"`).
 7. Report warnings and best-effort resolutions to the user.
+8. If the user needs a trace type or option that this guide does not list (for example one added in a newer Enterprise release), pass it through: an unknown `trace_type` is sent to the server as is with a warning, and any key can go in `trace_configuration`. Report the server's answer. Do not invent parameters or values.
+
+## 10. Coverage of the REST `trace` Operation
+
+What `utility_network_trace` sends to `UtilityNetworkServer/trace`, so you know what it can and cannot express:
+
+| REST parameter | Tool argument | Notes |
+|----------------|---------------|-------|
+| `traceType` | `trace_type` | Taken from the saved trace when `named_trace_name` is given |
+| `traceLocations` | `starting_points`, `barriers`, `stopping_points` | `startingPoint`, `barrier`, `stoppingPoint` entries |
+| `traceConfiguration` | `trace_configuration`, `configuration_overrides`, tier defaults, scoping arguments | Every key in section 5 can be sent |
+| `traceConfigurationGlobalId` | `named_trace_name` | The name is resolved to the GlobalID for you |
+| `resultTypes` | `result_types` | Section 6 |
+| `moment` | `moment` | |
+| `outSR` | `out_sr` | |
+| `gdbVersion` | `version_name` | |
+| `sessionId` | not exposed | Traces are read-only. A version that another session holds an exclusive edit lock on is rejected by the server |
+| `async` | not exposed | Every trace runs synchronously. A very long trace can hit a proxy or server time-out: narrow it with barriers, output filters or fewer result types |
+| `f` | not exposed | Always JSON. The `pbf` format is not used |
+
+The `paths` result type (Enterprise 12.2) and a `functionName` alias are the two options not verified against a server yet.
