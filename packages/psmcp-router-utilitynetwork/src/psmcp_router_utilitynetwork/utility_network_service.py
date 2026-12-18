@@ -65,7 +65,7 @@ _ASSOCIATION_TYPE_NAMES: dict[int, str] = {
     3: "structuralAttachment",
 }
 
-# Accepted trace types for the generic trace tool
+# Accepted trace types for the legacy network_trace tool (disabled; see utility_network_trace)
 _ACCEPTED_TRACE_TYPES = frozenset(
     {"isolation", "connected", "subnetwork", "subnetworkController", "loops", "shortestPath"}
 )
@@ -1151,10 +1151,26 @@ def _strip_trace_suffix(name: str) -> str:
     return normalized
 
 
+def _query_trace_configurations(un_manager: UtilityNetworkManager) -> list[dict[str, Any]]:
+    """Return every named trace configuration, raising if the server returned an error.
+
+    The REST ``traceConfigurations/query`` call answers HTTP 200 with an ``error`` body
+    for problems such as an expired token. Treating that as "no named traces" would hide
+    the real failure, so surface it instead.
+    """
+    result = un_manager.trace_configurations().query()
+    error = result.get("error") if isinstance(result, dict) else None
+    if error:
+        raise RuntimeError(
+            f"Could not read named trace configurations: {error.get('message', error)} "
+            f"(code {error.get('code', '?')}). Check the ArcGIS token and service URL."
+        )
+    return result.get("traceConfigurations", []) or []
+
+
 def _named_trace_config(un_manager: UtilityNetworkManager, named_trace_name: str) -> dict[str, Any]:
     """Look up a named trace configuration by name and return its full record."""
-    result = un_manager.trace_configurations().query()
-    configs = result.get("traceConfigurations", []) or []
+    configs = _query_trace_configurations(un_manager)
     target = named_trace_name.strip().lower()
 
     named = [(str(cfg.get("title") or cfg.get("name") or ""), cfg) for cfg in configs]
@@ -1202,6 +1218,15 @@ def _named_trace_global_id(un_manager: UtilityNetworkManager, named_trace_name: 
 # ---------------------------------------------------------------------------
 # Terminal and tier helpers
 # ---------------------------------------------------------------------------
+
+
+# recommendedFor value for a device's only terminal: valid for every trace direction.
+TERMINAL_ANY_DIRECTION = "any"
+SINGLE_TERMINAL_NOTE = (
+    "This feature has a single terminal. Use it for every trace type (upstream, "
+    "downstream, isolation, ...); its isUpstreamTerminal flag does not restrict "
+    "the trace direction."
+)
 
 
 def _terminal_recommended_for(is_upstream_terminal: bool | None) -> str | None:
@@ -1772,6 +1797,503 @@ def _run_trace_with_subnetwork(
 
 
 # ---------------------------------------------------------------------------
+# Utility network trace helpers (full UtilityNetworkServer/trace request surface)
+# ---------------------------------------------------------------------------
+_UN_TRACE_TYPES = frozenset(
+    {
+        "connected",
+        "subnetwork",
+        "subnetworkController",
+        "upstream",
+        "downstream",
+        "loops",
+        "shortestPath",
+        "isolation",
+        # Enterprise 12.1+: path (replaces shortestPath) and circuit (telecom domains).
+        "path",
+        "circuit",
+    }
+)
+# Trace types whose behavior comes from the tier's subnetwork definition. The REST API
+# does not auto-populate it (Pro does), so the router sends it as the configuration.
+_TIER_AWARE_TRACE_TYPES = frozenset(
+    {"upstream", "downstream", "isolation", "subnetwork", "subnetworkController"}
+)
+_UN_RESULT_TYPES = frozenset(
+    {"elements", "aggregatedGeometry", "connectivity", "features", "associations", "circuits"}
+)
+_DEFAULT_MAX_ELEMENTS = 500
+# Accepted spellings for location properties -> REST property name.
+_LOCATION_KEY_ALIASES = {
+    "global_id": "globalId",
+    "globalid": "globalId",
+    "terminal_id": "terminalId",
+    "terminalid": "terminalId",
+    "percent_along": "percentAlong",
+    "percentalong": "percentAlong",
+    "is_filter_barrier": "isFilterBarrier",
+    "isfilterbarrier": "isFilterBarrier",
+}
+_RESULT_TYPE_KEY_ALIASES = {
+    "include_geometry": "includeGeometry",
+    "include_propagated_values": "includePropagatedValues",
+    "include_domain_descriptions": "includeDomainDescriptions",
+    "include_flow_directions": "includeFlowDirections",
+    "network_attribute_names": "networkAttributeNames",
+    "diagram_template_name": "diagramTemplateName",
+    "result_type_fields": "resultTypeFields",
+}
+
+
+def _normalize_trace_location(
+    loc: dict[str, Any], location_type: str, label: str
+) -> dict[str, Any]:
+    """Convert a caller-supplied location to a REST ``traceLocations`` entry.
+
+    Accepts snake_case or camelCase keys. Raises ``ValueError`` if the location
+    is not a dict or has no ``globalId``.
+    """
+    if not isinstance(loc, dict):
+        raise ValueError(f"{label} must be an object, got {type(loc).__name__}.")
+    entry: dict[str, Any] = {"traceLocationType": location_type}
+    for key, value in loc.items():
+        if value is None:
+            continue
+        rest_key = _LOCATION_KEY_ALIASES.get(str(key).lower(), key)
+        if rest_key == "traceLocationType":
+            continue
+        entry[rest_key] = value
+    if not entry.get("globalId"):
+        raise ValueError(f"{label} is missing 'global_id'.")
+    percent = entry.get("percentAlong")
+    if percent is not None and not 0.0 <= float(percent) <= 1.0:
+        raise ValueError(f"{label}: percent_along must be between 0.0 and 1.0.")
+    if location_type == "startingPoint":
+        entry.pop("isFilterBarrier", None)
+    return entry
+
+
+def _normalize_result_types(
+    result_types: list[str | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Validate and normalize ``resultTypes``; defaults to ``[{"type": "elements"}]``."""
+    if not result_types:
+        return [{"type": "elements"}]
+    normalized: list[dict[str, Any]] = []
+    for item in result_types:
+        if isinstance(item, str):
+            item = {"type": item}
+        if not isinstance(item, dict):
+            raise ValueError("Each result type must be a string or an object.")
+        entry = {_RESULT_TYPE_KEY_ALIASES.get(str(k), k): v for k, v in item.items()}
+        rtype = entry.get("type")
+        if rtype not in _UN_RESULT_TYPES:
+            raise ValueError(
+                f"Invalid result type '{rtype}'. "
+                f"Accepted values: {', '.join(sorted(_UN_RESULT_TYPES))}."
+            )
+        normalized.append(entry)
+    return normalized
+
+
+def _validate_trace_request(
+    trace_type: str | None,
+    starting_points: list[dict[str, Any]] | None,
+    barriers: list[dict[str, Any]] | None,
+    subnetwork_name: str | None,
+    stopping_points: list[dict[str, Any]] | None = None,
+    trace_configuration: dict[str, Any] | None = None,
+    *,
+    named_trace: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize the locations and apply the rules that are certain for a trace type.
+
+    Returns ``(starting_points, barriers, stopping_points)`` as REST ``traceLocations``
+    entries. Raises ``ValueError`` only for requests the server cannot accept:
+    malformed locations, no starting point where one is required, and stopping points
+    on a trace type that does not use them.
+
+    The tool stays open-ended on purpose. A trace type it does not know is passed to
+    the server as is. Rules that Esri documents as a recommendation or that differ by
+    server version (one starting point for loops, two for shortestPath, a stopping
+    point for path) are reported by ``_trace_warnings`` and left to the server.
+    A ``named_trace`` carries its own configuration, so only the locations are checked.
+    """
+    if not trace_type and not named_trace:
+        raise ValueError(
+            "trace_type is required unless named_trace_name is given. "
+            f"Known values: {', '.join(sorted(_UN_TRACE_TYPES))}."
+        )
+    starts = [
+        _normalize_trace_location(p, "startingPoint", f"starting_points[{i}]")
+        for i, p in enumerate(starting_points or [])
+    ]
+    barrier_locs = [
+        _normalize_trace_location(b, "barrier", f"barriers[{i}]")
+        for i, b in enumerate(barriers or [])
+    ]
+    stop_locs = [
+        _normalize_trace_location(s, "stoppingPoint", f"stopping_points[{i}]")
+        for i, s in enumerate(stopping_points or [])
+    ]
+    if named_trace or trace_type not in _UN_TRACE_TYPES:
+        return starts, barrier_locs, stop_locs
+
+    if stop_locs and trace_type != "path":
+        raise ValueError("stopping_points are only used by path traces.")
+    by_subnetwork = trace_type in {"subnetwork", "subnetworkController"} and bool(subnetwork_name)
+    by_circuit_name = trace_type == "circuit" and bool(
+        (trace_configuration or {}).get("circuitName")
+    )
+    if not starts and not (by_subnetwork or by_circuit_name):
+        raise ValueError(
+            "At least one starting point is required. Only subnetwork / "
+            "subnetworkController traces (with subnetwork_name) and circuit traces "
+            "(with trace_configuration.circuitName) may omit starting points."
+        )
+    if by_subnetwork or by_circuit_name:
+        # The REST API expects an empty location list when a subnetwork or circuit
+        # is identified by name.
+        starts = []
+    return starts, barrier_locs, stop_locs
+
+
+def _trace_warnings(
+    trace_type: str | None,
+    starting_points: list[dict[str, Any]] | None,
+    stopping_points: list[dict[str, Any]] | None,
+    named_trace_name: str | None = None,
+) -> list[str]:
+    """Non-fatal advice attached to a utility network trace response."""
+    if named_trace_name or not trace_type:
+        return []
+    warnings: list[str] = []
+    n_starts = len(starting_points or [])
+    if trace_type not in _UN_TRACE_TYPES:
+        warnings.append(
+            f"trace_type '{trace_type}' is not one this tool knows "
+            f"({', '.join(sorted(_UN_TRACE_TYPES))}). It was sent to the server as is, "
+            "without input checks or tier defaults."
+        )
+    if trace_type == "shortestPath":
+        warnings.append(
+            "shortestPath is deprecated from ArcGIS Enterprise 12.1. Use trace_type='path' "
+            "with one starting point, one stopping point and "
+            "trace_configuration.shortestPathNetworkAttributeName."
+        )
+        if n_starts < 2:
+            warnings.append(
+                "A shortestPath trace normally needs two starting points (the two ends of "
+                f"the path); {n_starts} were given, so the server may reject it."
+            )
+    if trace_type == "loops" and n_starts > 1:
+        warnings.append(
+            "A loops trace normally starts from a single starting point; the server may "
+            "ignore the extra starting points or reject the request."
+        )
+    if trace_type == "path" and not stopping_points:
+        warnings.append(
+            "No stopping_points were given. Traditional domain networks require at least "
+            "one stopping point for a path trace; only telecom domain networks can omit it."
+        )
+    return warnings
+
+
+def _build_trace_configuration(
+    trace_configuration: dict[str, Any] | None,
+    domain_network_name: str | None,
+    tier_name: str | None,
+    subnetwork_name: str | None,
+    target_tier_name: str | None = None,
+    configuration_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the REST ``traceConfiguration``.
+
+    The scoping hints fill keys that are missing or empty and never replace a
+    populated value. ``configuration_overrides`` is applied last and does replace.
+    """
+    config = copy.deepcopy(trace_configuration) if trace_configuration else {}
+    for key, value in (
+        ("domainNetworkName", domain_network_name),
+        ("tierName", tier_name),
+        ("targetTierName", target_tier_name),
+        ("subnetworkName", subnetwork_name),
+    ):
+        if value and not config.get(key):
+            config[key] = value
+    if configuration_overrides:
+        config.update(copy.deepcopy(configuration_overrides))
+    return config
+
+
+def _has_filter_barrier(config: dict[str, Any], barrier_locations: list[dict[str, Any]]) -> bool:
+    """True if an isolation trace has a filter barrier from the configuration or a location."""
+    return bool(
+        config.get("filterBarriers")
+        or config.get("filterFunctionBarriers")
+        or any(b.get("isFilterBarrier") for b in barrier_locations)
+    )
+
+
+def _tier_default_configuration(
+    gis: GIS,
+    service_url: str,
+    starts: list[dict[str, Any]],
+    domain_network_name: str | None,
+    tier_name: str | None,
+    token: str | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Find the tier subnetwork definition to use as the trace configuration.
+
+    The tier comes from the first starting point's subnetwork membership, or from
+    ``domain_network_name`` + ``tier_name`` when there are no starting points.
+
+    Returns ``(configuration, tier_info, early_result)``. ``early_result`` is a
+    ``TIER_AMBIGUOUS`` / ``TIER_NO_MEMBERSHIP`` resolution the caller must return as is.
+    Lookup failures are logged and yield an empty configuration.
+    """
+    try:
+        data_element = _get_data_element(service_url, token)
+        if starts:
+            resolution = _resolve_feature_tier(
+                gis,
+                service_url,
+                starts[0]["globalId"],
+                data_element,
+                domain_network_name=domain_network_name,
+                tier_name=tier_name,
+            )
+            if resolution.get("status") != TIER_RESOLVED:
+                return {}, None, resolution
+            domain_name = resolution["domainNetworkName"]
+            resolved_tier = resolution["tierName"]
+            resolved_by = resolution.get("resolvedBy")
+        elif domain_network_name and tier_name:
+            domain_name, resolved_tier, resolved_by = domain_network_name, tier_name, "explicit"
+        else:
+            return {}, None, None
+        found = _parse_tier_definition(data_element, domain_name, resolved_tier)
+        if found is None:
+            return {}, None, None
+        config = _parse_tier_trace_configuration(found[1])
+        if not config:
+            return {}, None, None
+        # The tier definition may leave these empty; the server needs them to scope the trace.
+        for key, value in (("domainNetworkName", domain_name), ("tierName", resolved_tier)):
+            if not config.get(key):
+                config[key] = value
+        return config, {"resolvedBy": resolved_by, "tierName": resolved_tier}, None
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve tier definition for utility network trace (%s); "
+            "using the supplied configuration/hints.",
+            exc,
+        )
+        return {}, None, None
+
+
+def _apply_version(un_manager: UtilityNetworkManager, version_name: str | None) -> None:
+    """Point a manager at a named branch version (the REST ``gdbVersion`` parameter).
+
+    ``UtilityNetworkManager.trace`` sends ``gdbVersion`` from ``_version_name``. Setting it
+    directly avoids building a ``VersionManager`` ``Version`` object for a read-only trace.
+    ``sessionId`` stays empty, so a version that another session holds an exclusive edit
+    lock on is rejected by the server.
+    """
+    if version_name:
+        un_manager._version_name = version_name
+
+
+def run_utility_network_trace(
+    gis: GIS,
+    network_service_url: str,
+    trace_type: str | None = None,
+    starting_points: list[dict[str, Any]] | None = None,
+    barriers: list[dict[str, Any]] | None = None,
+    trace_configuration: dict[str, Any] | None = None,
+    result_types: list[str | dict[str, Any]] | None = None,
+    domain_network_name: str | None = None,
+    tier_name: str | None = None,
+    subnetwork_name: str | None = None,
+    use_tier_defaults: bool = True,
+    moment: int | None = None,
+    out_sr: int | None = None,
+    token: str | None = None,
+    stopping_points: list[dict[str, Any]] | None = None,
+    target_tier_name: str | None = None,
+    configuration_overrides: dict[str, Any] | None = None,
+    named_trace_name: str | None = None,
+    version_name: str | None = None,
+) -> dict[str, Any]:
+    """Execute any UtilityNetworkServer ``trace`` request.
+
+    ``trace_configuration`` is sent as the REST ``traceConfiguration`` and replaces
+    the tier defaults. When it is omitted and the trace type is subnetwork-based
+    (upstream, downstream, isolation, subnetwork, subnetworkController) and
+    ``use_tier_defaults`` is true, the tier's subnetwork definition is used instead.
+    ``configuration_overrides`` is merged on top of either.
+
+    With ``named_trace_name`` the saved configuration is used (REST
+    ``traceConfigurationGlobalId``) and its persisted trace type replaces ``trace_type``.
+    The locations, ``result_types``, ``moment``, ``out_sr`` and ``version_name`` still apply.
+
+    A ``TIER_AMBIGUOUS`` / ``TIER_NO_MEMBERSHIP`` resolution is returned unchanged when
+    the tier cannot be resolved. Raises ``ValueError`` for requests that cannot be valid
+    (see ``_validate_trace_request``), including an isolation trace with no
+    filter barrier. The returned dict carries ``_traceType`` and, when relevant,
+    ``_warnings``; callers pop both before building a response.
+    """
+    named_trace = bool(named_trace_name)
+    if not named_trace:
+        starts, barrier_locs, stop_locs = _validate_trace_request(
+            trace_type,
+            starting_points,
+            barriers,
+            subnetwork_name,
+            stopping_points,
+            trace_configuration,
+        )
+    rest_result_types = _normalize_result_types(result_types)
+    un_manager = UtilityNetworkManager(_utility_network_url(network_service_url), gis=gis)
+    _apply_version(un_manager, version_name)
+
+    notes: list[str] = []
+    named_config_id: str | None = None
+    tier_info: dict[str, Any] | None = None
+    configuration: dict[str, Any] = {}
+    resolved_type = trace_type
+    if named_trace:
+        named_config = _named_trace_config(un_manager, str(named_trace_name))
+        named_config_id = named_config.get("globalId")
+        if not named_config_id:
+            raise ValueError(f"Named trace '{named_trace_name}' has no globalId.")
+        resolved_type = named_config.get("traceType") or trace_type or "connected"
+        starts, barrier_locs, stop_locs = _validate_trace_request(
+            resolved_type,
+            starting_points,
+            barriers,
+            subnetwork_name,
+            stopping_points,
+            trace_configuration,
+            named_trace=True,
+        )
+        ignored = [
+            name
+            for name, value in (
+                ("trace_configuration", trace_configuration),
+                ("configuration_overrides", configuration_overrides),
+                ("domain_network_name", domain_network_name),
+                ("tier_name", tier_name),
+                ("target_tier_name", target_tier_name),
+                ("subnetwork_name", subnetwork_name),
+            )
+            if value
+        ]
+        if ignored:
+            notes.append(
+                f"The saved trace '{named_trace_name}' carries its own configuration, so "
+                f"{', '.join(ignored)} was ignored."
+            )
+    else:
+        base = trace_configuration
+        if use_tier_defaults and not trace_configuration and trace_type in _TIER_AWARE_TRACE_TYPES:
+            tier_config, tier_info, early_result = _tier_default_configuration(
+                gis, network_service_url, starts, domain_network_name, tier_name, token
+            )
+            if early_result is not None:
+                return early_result
+            if tier_config:
+                base = tier_config
+        configuration = _build_trace_configuration(
+            base,
+            domain_network_name,
+            tier_name,
+            subnetwork_name,
+            target_tier_name,
+            configuration_overrides,
+        )
+        if trace_type == "isolation" and not _has_filter_barrier(configuration, barrier_locs):
+            raise ValueError(
+                "An isolation trace needs a filter barrier that identifies the isolating "
+                "devices. Put one in trace_configuration (or configuration_overrides) under "
+                "'filterBarriers', for example a category condition on the network category "
+                "that marks isolating devices, or mark a barrier location with "
+                "is_filter_barrier=true."
+            )
+
+    locations = starts + barrier_locs + stop_locs
+    logger.info(
+        "Running utility network %s trace%s (%d starting points, %d barriers, "
+        "%d stopping points, results=%s)",
+        resolved_type,
+        f" from saved trace '{named_trace_name}'" if named_trace else "",
+        len(starts),
+        len(barrier_locs),
+        len(stop_locs),
+        [r["type"] for r in rest_result_types],
+    )
+
+    def _do_trace() -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "locations": locations,
+            "trace_type": resolved_type,
+            "moment": moment,
+            "configuration": configuration or None,
+            "result_types": rest_result_types,
+            "out_sr": out_sr,
+        }
+        if named_config_id:
+            kwargs["trace_config_global_id"] = str(named_config_id)
+        return un_manager.trace(**kwargs)
+
+    raw = _do_trace()
+    if raw.get("error", {}).get("extendedCode") == _NO_STARTING_POINTS:
+        logger.warning(
+            "Utility network trace found no starting points; validating topology and retrying."
+        )
+        _validate_topology(un_manager, network_service_url, gis)
+        raw = _do_trace()
+    if isinstance(raw, dict):
+        raw["_traceType"] = resolved_type
+        if tier_info is not None:
+            raw["_tierResolution"] = tier_info
+        if notes:
+            raw["_warnings"] = notes
+    return raw
+
+
+def _fill_source_names(results: dict[str, Any]) -> None:
+    """Set an empty element ``sourceName`` from the response's ``sourceMapping``.
+
+    Some services return data element sources without a name, which leaves the
+    enriched ``sourceName`` empty. The trace response always carries the mapping.
+    """
+    mapping = results.get("sourceMapping") or {}
+    for elem in results.get("elements") or []:
+        if isinstance(elem, dict) and not elem.get("sourceName"):
+            name = mapping.get(str(elem.get("networkSourceId")))
+            if name:
+                elem["sourceName"] = name
+
+
+def _limit_trace_elements(raw: dict[str, Any], max_elements: int | None) -> dict[str, Any]:
+    """Cap ``traceResults.elements`` and record the original count."""
+    results = raw.get("traceResults", raw)
+    elements = results.get("elements") if isinstance(results, dict) else None
+    if not isinstance(elements, list):
+        return raw
+    results["totalElements"] = len(elements)
+    if max_elements is not None and max_elements >= 0 and len(elements) > max_elements:
+        results["elements"] = elements[:max_elements]
+        results["truncated"] = True
+        results["note"] = (
+            f"showing {max_elements} of {len(elements)} elements; "
+            "raise max_elements or use summarize=True for the full picture."
+        )
+    return raw
+
+
+# ---------------------------------------------------------------------------
 # Customer data, device terminals, and validation helpers
 # ---------------------------------------------------------------------------
 
@@ -1910,6 +2432,13 @@ def get_device_terminals(
                 }
                 for t in cfg.get("terminals", []) or []
             ]
+            terminal_note = None
+            if len(terminals) == 1:
+                # A lone terminal is the only way into the device, so it is the correct
+                # start for every trace direction. Its isUpstreamTerminal flag would
+                # otherwise label it "downstream" or "upstream", which misleads callers.
+                terminals[0]["recommendedFor"] = TERMINAL_ANY_DIRECTION
+                terminal_note = SINGLE_TERMINAL_NOTE
             usage_type = source.get("utilityNetworkFeatureClassUsageType")
             tier_info = _feature_tier_info(flc, domain, attrs)
             return {
@@ -1927,6 +2456,7 @@ def get_device_terminals(
                 "terminalConfigurationName": cfg.get("terminalConfigurationName"),
                 "terminals": terminals,
                 "terminalCount": len(terminals),
+                **({"terminalNote": terminal_note} if terminal_note else {}),
                 "subnetworkName": tier_info["subnetworkName"],
                 "subnetworkNames": tier_info["subnetworkNames"],
                 "tiers": tier_info["tiers"],
@@ -2371,106 +2901,110 @@ async def network_refresh_metadata(
     }
 
 
-@utilitynetwork_router.tool(name="network_downstream_trace")
-async def network_downstream_trace(
-    starting_global_id: str,
-    network_service_url: str | None = None,
-    domain_network_name: str | None = None,
-    tier_name: str | None = None,
-    terminal_id: int | None = None,
-    percent_along: float | None = None,
-    token: str | None = None,
-) -> dict[str, Any]:
-    """Execute a downstream trace on the utility network from a starting feature global ID.
+# DISABLED: 'network_downstream_trace' is no longer exposed as an MCP tool.
+# Use utility_network_trace(trace_type="downstream", ...) instead. Kept for reference; do not delete.
+# @utilitynetwork_router.tool(name="network_downstream_trace")
+# async def network_downstream_trace(
+#     starting_global_id: str,
+#     network_service_url: str | None = None,
+#     domain_network_name: str | None = None,
+#     tier_name: str | None = None,
+#     terminal_id: int | None = None,
+#     percent_along: float | None = None,
+#     token: str | None = None,
+# ) -> dict[str, Any]:
+#     """Execute a downstream trace on the utility network from a starting feature global ID.
+#
+#     Prerequisite: call ``network_initialize_session`` first if not already done this session.
+#
+#     Calls the UN trace REST endpoint directly with traceType="downstream".
+#     No named/persisted trace configuration is used.
+#
+#     The from-tier is derived from the start feature's subnetwork membership, and
+#     that tier's subnetwork trace definition (condition barriers + inclusion flags)
+#     is applied automatically so the trace stops at barriers and subnetwork controllers.
+#
+#     - For junction features, supply terminal_id to identify the correct terminal.
+#     - For edge features, supply percent_along (0.0-1.0) to locate the starting
+#       point along the edge.
+#     - Omitting both works when the feature has a single terminal.
+#     - domain_network_name and tier_name are optional hints. In a partitioned
+#       domain the feature resolves to a single tier, so they can be omitted. In a
+#       hierarchical domain where the feature belongs to several tiers, supply
+#       tier_name to disambiguate; if it is still ambiguous (or the feature is not a
+#       subnetwork member) a structured result is returned instead of a trace.
+#     """
+#     service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
+#     if not service_url:
+#         raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
+#     gis = _connect_gis(token)
+#     raw = await asyncio.to_thread(
+#         run_trace,
+#         gis,
+#         service_url,
+#         "downstream",
+#         starting_global_id,
+#         domain_network_name,
+#         tier_name,
+#         terminal_id,
+#         percent_along,
+#         service_url,
+#         token,
+#     )
+#     return _trace_response("downstream", service_url, starting_global_id, raw)
 
-    Prerequisite: call ``network_initialize_session`` first if not already done this session.
 
-    Calls the UN trace REST endpoint directly with traceType="downstream".
-    No named/persisted trace configuration is used.
-
-    The from-tier is derived from the start feature's subnetwork membership, and
-    that tier's subnetwork trace definition (condition barriers + inclusion flags)
-    is applied automatically so the trace stops at barriers and subnetwork controllers.
-
-    - For junction features, supply terminal_id to identify the correct terminal.
-    - For edge features, supply percent_along (0.0-1.0) to locate the starting
-      point along the edge.
-    - Omitting both works when the feature has a single terminal.
-    - domain_network_name and tier_name are optional hints. In a partitioned
-      domain the feature resolves to a single tier, so they can be omitted. In a
-      hierarchical domain where the feature belongs to several tiers, supply
-      tier_name to disambiguate; if it is still ambiguous (or the feature is not a
-      subnetwork member) a structured result is returned instead of a trace.
-    """
-    service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
-    if not service_url:
-        raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
-    gis = _connect_gis(token)
-    raw = await asyncio.to_thread(
-        run_trace,
-        gis,
-        service_url,
-        "downstream",
-        starting_global_id,
-        domain_network_name,
-        tier_name,
-        terminal_id,
-        percent_along,
-        service_url,
-        token,
-    )
-    return _trace_response("downstream", service_url, starting_global_id, raw)
-
-
-@utilitynetwork_router.tool(name="network_upstream_trace")
-async def network_upstream_trace(
-    starting_global_id: str,
-    network_service_url: str | None = None,
-    domain_network_name: str | None = None,
-    tier_name: str | None = None,
-    terminal_id: int | None = None,
-    percent_along: float | None = None,
-    token: str | None = None,
-) -> dict[str, Any]:
-    """Execute an upstream trace on the utility network from a starting feature global ID.
-
-    Prerequisite: call ``network_initialize_session`` first if not already done this session.
-
-    Calls the UN trace REST endpoint directly with traceType="upstream".
-    No named/persisted trace configuration is used.
-
-    The from-tier is derived from the start feature's subnetwork membership, and
-    that tier's subnetwork trace definition (condition barriers + inclusion flags)
-    is applied automatically so the trace stops at subnetwork controllers.
-
-    - For junction features, supply terminal_id to identify the correct terminal.
-    - For edge features, supply percent_along (0.0-1.0) to locate the starting
-      point along the edge.
-    - Omitting both works when the feature has a single terminal.
-    - domain_network_name and tier_name are optional hints. In a partitioned
-      domain the feature resolves to a single tier, so they can be omitted. In a
-      hierarchical domain where the feature belongs to several tiers, supply
-      tier_name to disambiguate; if it is still ambiguous (or the feature is not a
-      subnetwork member) a structured result is returned instead of a trace.
-    """
-    service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
-    if not service_url:
-        raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
-    gis = _connect_gis(token)
-    raw = await asyncio.to_thread(
-        run_trace,
-        gis,
-        service_url,
-        "upstream",
-        starting_global_id,
-        domain_network_name,
-        tier_name,
-        terminal_id,
-        percent_along,
-        service_url,
-        token,
-    )
-    return _trace_response("upstream", service_url, starting_global_id, raw)
+# DISABLED: 'network_upstream_trace' is no longer exposed as an MCP tool.
+# Use utility_network_trace(trace_type="upstream", ...) instead. Kept for reference; do not delete.
+# @utilitynetwork_router.tool(name="network_upstream_trace")
+# async def network_upstream_trace(
+#     starting_global_id: str,
+#     network_service_url: str | None = None,
+#     domain_network_name: str | None = None,
+#     tier_name: str | None = None,
+#     terminal_id: int | None = None,
+#     percent_along: float | None = None,
+#     token: str | None = None,
+# ) -> dict[str, Any]:
+#     """Execute an upstream trace on the utility network from a starting feature global ID.
+#
+#     Prerequisite: call ``network_initialize_session`` first if not already done this session.
+#
+#     Calls the UN trace REST endpoint directly with traceType="upstream".
+#     No named/persisted trace configuration is used.
+#
+#     The from-tier is derived from the start feature's subnetwork membership, and
+#     that tier's subnetwork trace definition (condition barriers + inclusion flags)
+#     is applied automatically so the trace stops at subnetwork controllers.
+#
+#     - For junction features, supply terminal_id to identify the correct terminal.
+#     - For edge features, supply percent_along (0.0-1.0) to locate the starting
+#       point along the edge.
+#     - Omitting both works when the feature has a single terminal.
+#     - domain_network_name and tier_name are optional hints. In a partitioned
+#       domain the feature resolves to a single tier, so they can be omitted. In a
+#       hierarchical domain where the feature belongs to several tiers, supply
+#       tier_name to disambiguate; if it is still ambiguous (or the feature is not a
+#       subnetwork member) a structured result is returned instead of a trace.
+#     """
+#     service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
+#     if not service_url:
+#         raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
+#     gis = _connect_gis(token)
+#     raw = await asyncio.to_thread(
+#         run_trace,
+#         gis,
+#         service_url,
+#         "upstream",
+#         starting_global_id,
+#         domain_network_name,
+#         tier_name,
+#         terminal_id,
+#         percent_along,
+#         service_url,
+#         token,
+#     )
+#     return _trace_response("upstream", service_url, starting_global_id, raw)
 
 
 @utilitynetwork_router.tool(name="network_named_trace")
@@ -2542,8 +3076,7 @@ async def network_list_named_traces(
 
     def _query() -> dict[str, Any]:
         un_manager = UtilityNetworkManager(_utility_network_url(service_url), gis=gis)
-        result = un_manager.trace_configurations().query()
-        configs = result.get("traceConfigurations", [])
+        configs = _query_trace_configurations(un_manager)
         traces = [
             {
                 "name": cfg.get("title") or cfg.get("name", ""),
@@ -2573,6 +3106,13 @@ async def network_device_terminals(
     have multiple terminals. This tool resolves the valid terminals for a given
     feature so you can pick the correct ``terminal_id`` before calling
     ``network_named_trace`` (or another trace tool).
+
+    Each terminal has ``recommendedFor``:
+    - ``"any"``: the feature has exactly one terminal. Use it for every trace type,
+      and do not report its direction as a caveat (see ``terminalNote``).
+    - ``"upstream"`` / ``"downstream"``: on multi-terminal devices, start upstream and
+      isolation traces from the upstream terminal and downstream traces from the
+      downstream terminal. If the choice is unclear, ask the user.
     """
     service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
     if not service_url:
@@ -2599,73 +3139,219 @@ async def query_customer_data(
     return await asyncio.to_thread(get_customer_data, gis, service_url, global_ids, meter_ids)
 
 
-@utilitynetwork_router.tool(name="network_trace")
-async def network_trace(
-    starting_global_id: str,
-    trace_type: str,
+# DISABLED: 'network_trace' is no longer exposed as an MCP tool.
+# Use utility_network_trace(trace_type=..., ...) instead. Kept for reference; do not delete.
+# @utilitynetwork_router.tool(name="network_trace")
+# async def network_trace(
+#     starting_global_id: str,
+#     trace_type: str,
+#     network_service_url: str | None = None,
+#     domain_network_name: str | None = None,
+#     tier_name: str | None = None,
+#     terminal_id: int | None = None,
+#     percent_along: float | None = None,
+#     subnetwork_name: str | None = None,
+#     token: str | None = None,
+# ) -> dict[str, Any]:
+#     """Execute any type of utility network trace.
+#
+#     Prerequisite: call ``network_initialize_session`` first if not already done this session.
+#
+#     Use this tool for trace types not covered by the dedicated downstream/upstream
+#     tools: isolation, connected, subnetwork, subnetworkController, loops, shortestPath.
+#
+#     Each element in the trace results is enriched with resolved names:
+#     sourceName, assetGroupName, assetTypeName (from the cached data element).
+#     """
+#     if trace_type not in _ACCEPTED_TRACE_TYPES:
+#         return {
+#             "error": (
+#                 f"Invalid trace_type '{trace_type}'. "
+#                 f"Accepted values: {', '.join(sorted(_ACCEPTED_TRACE_TYPES))}."
+#             ),
+#         }
+#
+#     service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
+#     if not service_url:
+#         raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
+#
+#     gis = _connect_gis(token)
+#
+#     if trace_type == "subnetwork" and subnetwork_name:
+#         raw = await asyncio.to_thread(
+#             _run_trace_with_subnetwork,
+#             gis,
+#             service_url,
+#             trace_type,
+#             starting_global_id,
+#             domain_network_name,
+#             tier_name,
+#             terminal_id,
+#             percent_along,
+#             subnetwork_name,
+#         )
+#     else:
+#         raw = await asyncio.to_thread(
+#             run_trace,
+#             gis,
+#             service_url,
+#             trace_type,
+#             starting_global_id,
+#             domain_network_name,
+#             tier_name,
+#             terminal_id,
+#             percent_along,
+#             service_url,
+#             token,
+#         )
+#
+#     raw = _enrich_trace_elements(raw, service_url, token)
+#
+#     return _trace_response(trace_type, service_url, starting_global_id, raw)
+
+
+@utilitynetwork_router.tool(name="utility_network_trace")
+async def utility_network_trace(
+    trace_type: str | None = None,
+    starting_points: list[dict[str, Any]] | None = None,
+    barriers: list[dict[str, Any]] | None = None,
+    stopping_points: list[dict[str, Any]] | None = None,
+    trace_configuration: dict[str, Any] | None = None,
+    configuration_overrides: dict[str, Any] | None = None,
+    result_types: list[str | dict[str, Any]] | None = None,
     network_service_url: str | None = None,
     domain_network_name: str | None = None,
     tier_name: str | None = None,
-    terminal_id: int | None = None,
-    percent_along: float | None = None,
+    target_tier_name: str | None = None,
     subnetwork_name: str | None = None,
+    use_tier_defaults: bool = True,
+    named_trace_name: str | None = None,
+    version_name: str | None = None,
+    moment: int | None = None,
+    out_sr: int | None = None,
+    max_elements: int | None = _DEFAULT_MAX_ELEMENTS,
+    summarize: bool = False,
     token: str | None = None,
 ) -> dict[str, Any]:
-    """Execute any type of utility network trace.
+    """Run any utility network trace with the full UtilityNetworkServer ``trace`` options.
 
     Prerequisite: call ``network_initialize_session`` first if not already done this session.
+    ALWAYS read the ``utility_network_trace_guide`` prompt first. It lists, per trace
+    type, the mandatory and optional arguments and which tools to call to obtain them.
 
-    Use this tool for trace types not covered by the dedicated downstream/upstream
-    tools: isolation, connected, subnetwork, subnetworkController, loops, shortestPath.
+    trace_type (mandatory unless ``named_trace_name`` is given): connected | subnetwork |
+        subnetworkController | upstream | downstream | isolation | loops | path | circuit |
+        shortestPath (deprecated). Another value is sent to the server as is, with a warning.
+    starting_points: list of ``{"global_id": "{GUID}", "terminal_id": int?, "percent_along":
+        0.0-1.0?}``. Junctions need ``terminal_id`` when multi-terminal; edges need
+        ``percent_along``. Mandatory except for subnetwork/subnetworkController with
+        ``subnetwork_name`` and circuit with ``trace_configuration.circuitName``.
+    barriers: same shape, plus ``is_filter_barrier`` (an isolation trace needs a filter
+        barrier from here or from the configuration).
+    stopping_points: same shape. Only for ``path``; required for traditional domain networks.
+    trace_configuration: REST ``traceConfiguration``. Replaces the tier defaults entirely.
+    configuration_overrides: keys merged on top of the tier defaults (or on top of
+        ``trace_configuration``). Prefer this to change a few settings.
+    result_types: strings or objects: elements (default), features, connectivity,
+        aggregatedGeometry, associations, circuits. Objects may carry ``include_geometry``,
+        ``include_propagated_values``, ``include_flow_directions``, ``include_domain_descriptions``,
+        ``network_attribute_names`` etc.
+    domain_network_name / tier_name / target_tier_name / subnetwork_name: scoping values
+        written into the configuration when it does not already set them.
+    use_tier_defaults: for upstream, downstream, isolation, subnetwork and
+        subnetworkController with no ``trace_configuration``, use the tier's subnetwork
+        definition (the tier comes from the start feature's subnetwork membership, or from
+        ``domain_network_name`` + ``tier_name``). Set false for an empty configuration.
+    named_trace_name: run a saved trace configuration (find names with
+        ``network_list_named_traces``). Its persisted trace type and configuration are used,
+        so ``trace_type``, ``trace_configuration`` and the scoping values are ignored. Starting
+        points, barriers, ``result_types``, ``moment`` and ``out_sr`` still apply, so this
+        also covers saved traces with several starting points or barriers.
+    version_name: branch version to trace (REST ``gdbVersion``), for example
+        ``"owner.design_v1"``. Default is the DEFAULT version. Metadata, terminal and tier
+        lookups still read the default version.
+    moment / out_sr: optional session moment (epoch ms) and output spatial reference wkid.
+    max_elements: cap on returned ``elements`` (default 500; null = no cap).
+    summarize: also return grouped counts by source and asset group.
 
-    Each element in the trace results is enriched with resolved names:
-    sourceName, assetGroupName, assetTypeName (from the cached data element).
+    A response with ``status`` of ``tier_ambiguous`` or ``tier_no_membership`` means no trace
+    was run; see the prompt. ``{"error": ...}`` means the arguments were invalid. A
+    ``warnings`` list reports advice that did not stop the trace.
     """
-    if trace_type not in _ACCEPTED_TRACE_TYPES:
-        return {
-            "error": (
-                f"Invalid trace_type '{trace_type}'. "
-                f"Accepted values: {', '.join(sorted(_ACCEPTED_TRACE_TYPES))}."
-            ),
-        }
-
     service_url = network_service_url or os.getenv("UTILITY_NETWORK_URL")
     if not service_url:
         raise ValueError("Provide network_service_url or set UTILITY_NETWORK_URL.")
+    try:
+        # Validate before opening a GIS connection so bad input fails fast. A saved
+        # trace is checked after its trace type is known, inside run_utility_network_trace.
+        _validate_trace_request(
+            trace_type,
+            starting_points,
+            barriers,
+            subnetwork_name,
+            stopping_points,
+            trace_configuration,
+            named_trace=bool(named_trace_name),
+        )
+        _normalize_result_types(result_types)
+    except ValueError as exc:
+        return {"error": str(exc)}
 
     gis = _connect_gis(token)
-
-    if trace_type == "subnetwork" and subnetwork_name:
+    try:
         raw = await asyncio.to_thread(
-            _run_trace_with_subnetwork,
+            run_utility_network_trace,
             gis,
             service_url,
-            trace_type,
-            starting_global_id,
-            domain_network_name,
-            tier_name,
-            terminal_id,
-            percent_along,
-            subnetwork_name,
+            trace_type=trace_type,
+            starting_points=starting_points,
+            barriers=barriers,
+            trace_configuration=trace_configuration,
+            result_types=result_types,
+            domain_network_name=domain_network_name,
+            tier_name=tier_name,
+            subnetwork_name=subnetwork_name,
+            use_tier_defaults=use_tier_defaults,
+            moment=moment,
+            out_sr=out_sr,
+            token=token,
+            stopping_points=stopping_points,
+            target_tier_name=target_tier_name,
+            configuration_overrides=configuration_overrides,
+            named_trace_name=named_trace_name,
+            version_name=version_name,
         )
-    else:
-        raw = await asyncio.to_thread(
-            run_trace,
-            gis,
-            service_url,
-            trace_type,
-            starting_global_id,
-            domain_network_name,
-            tier_name,
-            terminal_id,
-            percent_along,
-            service_url,
-            token,
-        )
-
-    raw = _enrich_trace_elements(raw, service_url, token)
-
-    return _trace_response(trace_type, service_url, starting_global_id, raw)
+    except ValueError as exc:
+        # Raised after the trace type is known (for example an isolation trace with no
+        # filter barrier, or a saved trace that does not exist).
+        return {"error": str(exc)}
+    if raw.get("status") in {TIER_AMBIGUOUS, TIER_NO_MEMBERSHIP}:
+        return raw
+    resolved_type = raw.pop("_traceType", None) or trace_type or ""
+    run_warnings = raw.pop("_warnings", None) or []
+    if not (raw.get("success") is False or raw.get("error")):
+        raw = _enrich_trace_elements(raw, service_url, token)
+    first_start = (starting_points or [{}])[0] or {}
+    start_id = first_start.get("global_id") or first_start.get("globalId") or ""
+    response = _trace_response(
+        resolved_type, service_url, start_id, raw, named_trace_name=named_trace_name
+    )
+    results = response.get("traceResults")
+    if isinstance(results, dict):
+        _fill_source_names(results)
+    if summarize and isinstance(results, dict) and results.get("elements"):
+        summary = summarize_trace_results(results, source_mapping=results.get("sourceMapping"))
+        # The summary is counts only; the element list and its paging notes live in traceResults.
+        for key in ("elements", "truncated", "note"):
+            summary.pop(key, None)
+        response["summary"] = summary
+    if isinstance(results, dict):
+        _limit_trace_elements(response, max_elements)
+    warnings = _trace_warnings(trace_type, starting_points, stopping_points, named_trace_name)
+    warnings.extend(run_warnings)
+    if warnings:
+        response["warnings"] = warnings
+    return response
 
 
 @utilitynetwork_router.tool(name="network_query_associations")
@@ -2804,12 +3490,6 @@ def utility_network_downstream_customer_impact() -> str:
     return _read_skill("downstream_customer_impact.md")
 
 
-@utilitynetwork_router.prompt(name="utility_network_isolation_analysis")
-def utility_network_isolation_analysis() -> str:
-    """Guide the AI through identifying isolation devices for a network element."""
-    return _read_skill("isolation_analysis.md")
-
-
 @utilitynetwork_router.prompt(name="utility_network_spatial_impact")
 def utility_network_spatial_impact() -> str:
     """Guide the AI through assessing customer impact within a geographic area."""
@@ -2832,6 +3512,12 @@ def utility_network_customer_data_discovery() -> str:
 def utility_network_address_resolution() -> str:
     """Guide the AI through resolving an address to a network element GlobalID."""
     return _read_skill("address_to_network_element.md")
+
+
+@utilitynetwork_router.prompt(name="utility_network_trace_guide")
+def utility_network_trace_guide() -> str:
+    """Guide the AI through choosing and running any trace with utility_network_trace."""
+    return _read_skill("utilitynetwork_trace.md")
 
 
 @utilitynetwork_router.prompt(name="utility_network_trace_interpretation")

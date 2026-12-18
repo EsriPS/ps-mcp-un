@@ -28,7 +28,8 @@ Use named traces when the workflow requires barriers, functions (load sums, cust
 
 3. **Resolve the starting feature's terminal:**
    Call `network_device_terminals(global_id="{GlobalID}")`.
-   - Match terminal direction to the trace's `traceType`:
+   - If `terminalCount == 1` (`recommendedFor = "any"`): use that terminal for any trace type. No direction check and no caveat.
+   - If `terminalCount > 1`, match terminal direction to the trace's `traceType`:
      - downstream trace → DOWNSTREAM terminal (`recommendedFor = "downstream"`)
      - upstream/isolation trace → UPSTREAM terminal (`recommendedFor = "upstream"`)
    - If ambiguous: ask the user
@@ -45,6 +46,5 @@ Use named traces when the workflow requires barriers, functions (load sums, cust
 ## Fallback
 
 If NO named trace matches the user's intent:
-- Use `network_downstream_trace`, `network_upstream_trace`, or `network_trace` for simple traces
-- These do NOT include barriers, functions, or propagators
+- Use `utility_network_trace` for every other trace, simple or complex (directional, isolation, connected, subnetwork, loops, path, with barriers, functions or output filters). Follow the `utility_network_trace_guide` prompt
 - If complex config is needed but no named trace exists: recommend the GIS admin publish one
